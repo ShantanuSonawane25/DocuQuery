@@ -1,6 +1,7 @@
 import type { AskResponse, Citation, Conversation, ConversationSummary, DocumentRecord, UploadResult } from './types'
 
 const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+const BACKEND_UNAVAILABLE = 'Backend unavailable. Document processing and AI chat require the DocuQuery server.'
 
 export class ApiError extends Error {
   status: number
@@ -14,7 +15,7 @@ export class ApiError extends Error {
 }
 
 function readableError(body: unknown, status: number): string {
-  if (typeof body === 'string' && body.trim()) return body.trim()
+  if (typeof body === 'string') return BACKEND_UNAVAILABLE
   if (Array.isArray(body)) {
     const messages = body.map((item) => {
       if (!item || typeof item !== 'object') return ''
@@ -41,21 +42,33 @@ function readableError(body: unknown, status: number): string {
   return `The backend returned an error (${status}).`
 }
 
+async function readError(response: Response): Promise<ApiError> {
+  const contentType = response.headers.get('content-type') ?? ''
+  if (!contentType.toLowerCase().includes('json')) return new ApiError(BACKEND_UNAVAILABLE, response.status)
+  try {
+    const body: unknown = await response.json()
+    return new ApiError(readableError(body, response.status), response.status)
+  } catch {
+    return new ApiError(BACKEND_UNAVAILABLE, response.status)
+  }
+}
+
+function isJsonResponse(response: Response): boolean {
+  return (response.headers.get('content-type') ?? '').toLowerCase().includes('json')
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(`${baseUrl}${path}`, init)
   } catch {
-    throw new ApiError('Could not reach the backend. Check that the API is running and the frontend API URL is correct.')
+    throw new ApiError(BACKEND_UNAVAILABLE)
   }
-  if (!response.ok) {
-    const rawBody = await response.text().catch(() => '')
-    let body: unknown = rawBody
-    try { body = JSON.parse(rawBody) } catch { /* Keep plain-text HTTP errors readable. */ }
-    throw new ApiError(readableError(body, response.status), response.status)
-  }
+  if (!response.ok) throw await readError(response)
   if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
+  if (!isJsonResponse(response)) throw new ApiError(BACKEND_UNAVAILABLE, response.status)
+  try { return await response.json() as T }
+  catch { throw new ApiError(BACKEND_UNAVAILABLE, response.status) }
 }
 
 async function askStream(
@@ -78,14 +91,9 @@ async function askStream(
       }),
     })
   } catch {
-    throw new ApiError('Could not reach the backend. Check that the API is running and the frontend API URL is correct.')
+    throw new ApiError(BACKEND_UNAVAILABLE)
   }
-  if (!response.ok) {
-    const rawBody = await response.text().catch(() => '')
-    let body: unknown = rawBody
-    try { body = JSON.parse(rawBody) } catch { /* Preserve plain-text HTTP errors. */ }
-    throw new ApiError(readableError(body, response.status), response.status)
-  }
+  if (!response.ok) throw await readError(response)
   if (!response.body) throw new ApiError('The backend did not provide a streaming response.', response.status)
 
   const reader = response.body.getReader()
@@ -103,7 +111,7 @@ async function askStream(
       onSources(citations)
     }
     else if (event.type === 'token' && typeof event.content === 'string') onToken(event.content)
-    else if (event.type === 'error') throw new ApiError(event.detail || 'Could not complete the answer.', 502)
+    else if (event.type === 'error') throw new ApiError(safeServerMessage(event.detail) || 'Could not complete the answer.', 502)
     else if (event.type === 'complete' && typeof event.answer === 'string' && typeof event.conversation_id === 'string') {
       completion.response = { answer: event.answer, citations: [], conversation_id: event.conversation_id }
     }
@@ -137,6 +145,11 @@ async function askStream(
   return { ...completed, citations }
 }
 
+function safeServerMessage(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim() || /<\/?[a-z][\s\S]*>/i.test(value)) return undefined
+  return value.trim()
+}
+
 export const api = {
   documents: () => request<DocumentRecord[]>('/documents'),
   conversations: () => request<ConversationSummary[]>('/chat/conversations'),
@@ -155,11 +168,12 @@ export const api = {
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100))
     }
-    xhr.onerror = () => reject(new ApiError('Upload failed because the backend could not be reached.'))
-    xhr.ontimeout = () => reject(new ApiError('The upload timed out. Check your connection and try again.'))
+    xhr.onerror = () => reject(new ApiError(BACKEND_UNAVAILABLE))
+    xhr.ontimeout = () => reject(new ApiError(BACKEND_UNAVAILABLE))
     xhr.onload = () => {
       let body: unknown
-      try { body = JSON.parse(xhr.responseText) } catch { body = null }
+      const contentType = xhr.getResponseHeader('content-type') ?? ''
+      try { body = contentType.toLowerCase().includes('json') ? JSON.parse(xhr.responseText) : null } catch { body = null }
       if (xhr.status >= 200 && xhr.status < 300) resolve(body as UploadResult[])
       else reject(new ApiError(readableError(body, xhr.status), xhr.status, Array.isArray(body) ? body as UploadResult[] : undefined))
     }
@@ -170,5 +184,6 @@ export const api = {
 }
 
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'Something went wrong. Please try again.'
+  if (!(error instanceof Error)) return 'Something went wrong. Please try again.'
+  return safeServerMessage(error.message) ?? BACKEND_UNAVAILABLE
 }
